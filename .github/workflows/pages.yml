@@ -102,7 +102,7 @@ jobs:
             await page.getByRole('button',{name:'+ Добавить',exact:true}).click();
             assert.equal(await page.locator('.step').count(),5);
             await page.getByLabel('Заголовок',{exact:true}).fill('Пожелания тест');
-            await page.getByLabel('Telegram username').fill('meetapp_test');
+            await page.getByLabel('Адрес формы Formspree (обязательно)').fill('https://formspree.io/f/meetapptest');
             await page.reload({waitUntil:'networkidle'});
             assert.equal(await page.locator('.step').count(),5);
             assert.ok((await page.locator('.steps').innerText()).includes('Пожелания тест'));
@@ -117,6 +117,12 @@ jobs:
             const mobile=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:2});
             const guest=await mobile.newPage();
             guest.on('pageerror',e=>errors.push(e.message));
+            let submissions=0, payload;
+            await guest.route('https://formspree.io/f/meetapptest',async route=>{
+              submissions++;
+              payload=route.request().postDataJSON();
+              await route.fulfill({status:submissions===1?503:200,contentType:'application/json',headers:{'access-control-allow-origin':'*'},body:JSON.stringify({ok:submissions>1})});
+            });
             await guest.goto(link,{waitUntil:'networkidle'});
             await guest.getByRole('heading',{name:'У меня для тебя приглашение!'}).waitFor();
             await guest.getByRole('button',{name:'Открыть',exact:true}).click();
@@ -131,16 +137,18 @@ jobs:
             await guest.getByRole('button',{name:'Дальше',exact:true}).click();
             await guest.getByRole('heading',{name:'Буду ждать встречи!'}).waitFor();
             await guest.getByRole('button',{name:'Дальше',exact:true}).click();
-            await guest.getByRole('heading',{name:'Всё готово!'}).waitFor();
-            const summary=await guest.locator('.summary').innerText();
-            assert.ok(summary.includes('Тестовый ответ')&&summary.includes('Да!')&&summary.includes('Кино')&&summary.includes('Боулинг'));
-            assert.ok(!summary.includes('Когда и где?'));
-            const telegram=await guest.getByRole('link',{name:'Открыть Telegram и отправить'}).getAttribute('href');
-            assert.ok(telegram.startsWith('https://t.me/meetapp_test?text='));
-            assert.ok(decodeURIComponent(telegram).includes('Тестовый ответ'));
+            await guest.getByRole('alert').waitFor();
+            assert.equal(submissions,1);
+            await guest.getByRole('heading',{name:'Буду ждать встречи!'}).waitFor();
+            await guest.getByRole('button',{name:'Дальше',exact:true}).click();
+            await guest.getByRole('heading',{name:'Форма заполнена'}).waitFor();
+            assert.equal(submissions,2);
+            assert.ok(payload.message.includes('Тестовый ответ')&&payload.message.includes('Да!')&&payload.message.includes('Кино')&&payload.message.includes('Боулинг'));
+            assert.ok(!payload.message.includes('Когда и где?'));
+            assert.equal(await guest.locator('.paper button,.paper a').count(),0);
             assert.ok(await guest.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Mobile horizontal overflow');
             assert.deepEqual(errors,[]);
-            console.log('Mobile: guest flow, omitted screen, required answer, multi-select, free text, summary and Telegram link OK');
+            console.log('Mobile: guest flow, omitted screen, required answer, multi-select, free text, automatic submission, failure and retry, confirmation OK (mocked Formspree)');
           } finally {
             await browser.close();
           }
