@@ -51,3 +51,97 @@ jobs:
           exit 1
       - uses: actions/deploy-pages@v4
         id: deployment
+
+  smoke:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify published files
+        run: |
+          set -e
+          url="https://ryzenovod.github.io/meetapp/"
+          for i in $(seq 1 18); do
+            if curl -fsSL --max-time 10 "$url" -o /tmp/meetapp.html && grep -q 'app.js' /tmp/meetapp.html && curl -fsSL --max-time 10 "${url}app.js" -o /tmp/meetapp-app.js && curl -fsSL --max-time 10 "${url}qr.js" -o /tmp/meetapp-qr.js; then
+              node --check /tmp/meetapp-app.js
+              node --check /tmp/meetapp-qr.js
+              echo "Published HTML, JavaScript and QR library: OK"
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+      - name: Install browser test dependency
+        run: npm install --no-audit --no-fund --save-exact playwright-core@1.56.1
+      - name: Test live invitation builder and mobile guest
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright-core';
+          import assert from 'node:assert/strict';
+          const url = 'https://ryzenovod.github.io/meetapp/';
+          const browser = await chromium.launch({channel:'chrome',headless:true,args:['--no-sandbox']});
+          const errors = [];
+          try {
+            const desktop = await browser.newContext({viewport:{width:1280,height:900}});
+            const page = await desktop.newPage();
+            page.on('pageerror', e => errors.push(e.message));
+            const response = await page.goto(url,{waitUntil:'networkidle'});
+            assert.equal(response.status(),200);
+            await page.getByRole('heading',{name:'Создай свою встречу'}).waitFor();
+            assert.equal(await page.locator('.step').count(),4);
+            await page.getByRole('button',{name:'Удалить экран 3',exact:true}).click();
+            assert.equal(await page.locator('.step').count(),3);
+            assert.ok(!(await page.locator('.steps').innerText()).includes('Когда и где?'));
+            await page.locator('.step .name').nth(1).click();
+            await page.getByLabel('Тип экрана').selectOption('multi');
+            await page.getByRole('button',{name:'+ Добавить',exact:true}).click();
+            await page.getByLabel('Тип экрана').selectOption('input');
+            await page.getByRole('button',{name:'+ Добавить',exact:true}).click();
+            assert.equal(await page.locator('.step').count(),5);
+            await page.getByLabel('Заголовок',{exact:true}).fill('Пожелания тест');
+            await page.getByLabel('Telegram username').fill('meetapp_test');
+            await page.reload({waitUntil:'networkidle'});
+            assert.equal(await page.locator('.step').count(),5);
+            assert.ok((await page.locator('.steps').innerText()).includes('Пожелания тест'));
+            await page.getByRole('button',{name:'Создать ссылку и QR',exact:true}).click();
+            const linkInput=page.getByLabel('Ссылка на приглашение');
+            await linkInput.waitFor();
+            const link=await linkInput.inputValue();
+            assert.ok(link.startsWith(url+'#invite='));
+            await page.locator('canvas.qr').waitFor();
+            assert.ok(await page.locator('canvas.qr').evaluate(c=>c.width>100&&c.height>100));
+            console.log('Desktop: editor, deletion, adding screens, draft persistence, link and QR OK');
+            const mobile=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:2});
+            const guest=await mobile.newPage();
+            guest.on('pageerror',e=>errors.push(e.message));
+            await guest.goto(link,{waitUntil:'networkidle'});
+            await guest.getByRole('heading',{name:'У меня для тебя приглашение!'}).waitFor();
+            await guest.getByRole('button',{name:'Открыть',exact:true}).click();
+            assert.equal(await guest.getByRole('button',{name:'Дальше',exact:true}).isEnabled(),false);
+            await guest.getByRole('button',{name:'Да! 💕',exact:true}).click();
+            await guest.getByRole('button',{name:'Дальше',exact:true}).click();
+            await guest.locator('.choices button').nth(0).click();
+            await guest.locator('.choices button').nth(1).click();
+            await guest.getByRole('button',{name:'Дальше',exact:true}).click();
+            await guest.getByRole('heading',{name:'Пожелания тест'}).waitFor();
+            await guest.getByPlaceholder('Твой ответ…').fill('Тестовый ответ');
+            await guest.getByRole('button',{name:'Дальше',exact:true}).click();
+            await guest.getByRole('heading',{name:'Буду ждать встречи!'}).waitFor();
+            await guest.getByRole('button',{name:'Дальше',exact:true}).click();
+            await guest.getByRole('heading',{name:'Всё готово!'}).waitFor();
+            const summary=await guest.locator('.summary').innerText();
+            assert.ok(summary.includes('Тестовый ответ')&&summary.includes('Да!')&&summary.includes('Кино')&&summary.includes('Боулинг'));
+            assert.ok(!summary.includes('Когда и где?'));
+            const telegram=await guest.getByRole('link',{name:'Открыть Telegram и отправить'}).getAttribute('href');
+            assert.ok(telegram.startsWith('https://t.me/meetapp_test?text='));
+            assert.ok(decodeURIComponent(telegram).includes('Тестовый ответ'));
+            assert.ok(await guest.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Mobile horizontal overflow');
+            assert.deepEqual(errors,[]);
+            console.log('Mobile: guest flow, omitted screen, required answer, multi-select, free text, summary and Telegram link OK');
+          } finally {
+            await browser.close();
+          }
+          JS
